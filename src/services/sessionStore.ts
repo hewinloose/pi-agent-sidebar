@@ -203,18 +203,32 @@ function activityTimestamp(
 	);
 }
 
+interface SessionFile {
+	filePath: string;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+}
+
+async function describeSession(directory: string, name: string): Promise<SessionFile | undefined> {
+	const filePath = resolveContainedPath(directory, name);
+	if (!filePath) return undefined;
+	try {
+		const info = await stat(filePath);
+		if (!info.isFile()) return undefined;
+		return { filePath, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+	} catch {
+		return undefined;
+	}
+}
+
 async function parseSessionSummary(
-	directory: string,
-	name: string,
+	fileStat: SessionFile,
 	cwd: string,
 	activePath?: string,
 ): Promise<SessionSummary | undefined> {
-	const filePath = resolveContainedPath(directory, name);
-	if (!filePath) return undefined;
-
+	const { filePath } = fileStat;
 	try {
-		const fileStat = await stat(filePath);
-		if (!fileStat.isFile()) return undefined;
 		const sessionLines = await readSessionLines(filePath, fileStat.size);
 		const headerValue = sessionLines.lines[0];
 		if (!headerValue) return undefined;
@@ -272,8 +286,8 @@ async function parseSessionSummary(
 
 		const headerTimestamp = parseSessionTimestamp(header.timestamp);
 		const fileTimestamp: SessionTimestamp = {
-			value: fileStat.mtime.toISOString(),
-			epochMs: fileStat.mtime.getTime(),
+			value: new Date(fileStat.mtimeMs).toISOString(),
+			epochMs: fileStat.mtimeMs,
 		};
 		const createdAt = headerTimestamp ?? fileTimestamp;
 		const effectiveLastActivity = lastActivity ?? createdAt;
@@ -291,10 +305,35 @@ async function parseSessionSummary(
 	}
 }
 
+/** Display-only: switch and delete always validate directly against disk. */
+export type SessionSummaryCache = Map<string, SessionFile & {
+	cwd: string;
+	summary: Promise<SessionSummary | undefined>;
+}>;
+
+async function displaySummary(
+	file: SessionFile,
+	cwd: string,
+	activePath: string | undefined,
+	cache: SessionSummaryCache,
+): Promise<SessionSummary | undefined> {
+	let entry = cache.get(file.filePath);
+	if (!entry || entry.cwd !== cwd || entry.mtimeMs !== file.mtimeMs ||
+		entry.ctimeMs !== file.ctimeMs || entry.size !== file.size) {
+		// Share an in-flight read when two refreshes overlap.
+		entry = { ...file, cwd, summary: parseSessionSummary(file, cwd) };
+		cache.set(file.filePath, entry);
+	}
+	const summary = await entry.summary;
+	if (!summary && cache.get(file.filePath) === entry) cache.delete(file.filePath);
+	return summary && { ...summary, active: file.filePath === activePath };
+}
+
 export async function listProjectSessions(
 	cwd: string,
 	activePath?: string,
 	sessionDirectory?: string,
+	cache?: SessionSummaryCache,
 ): Promise<SessionSummary[]> {
 	// pi-lens-ignore: ts-path-traversal -- This option intentionally selects pi's storage root, not a child path., ts-path-traversal
 	const agentRoot =
@@ -316,16 +355,28 @@ export async function listProjectSessions(
 		return [];
 	}
 
-	const candidates = names
-		.filter((name) => name === path.basename(name) && name.endsWith(".jsonl"))
-		.sort((left, right) => left.localeCompare(right))
-		.slice(-MAX_SESSION_FILES);
-	const sessions = await Promise.all(
-		candidates.map((name) =>
-			parseSessionSummary(directory, name, cwd, activePath),
-		),
+	// File names reflect creation, not recent use. Bound concurrent metadata
+	// requests even when an old workspace has thousands of session files.
+	const files: SessionFile[] = [];
+	const candidates = names.filter((name) => name === path.basename(name) && name.endsWith(".jsonl"));
+	for (let offset = 0; offset < candidates.length; offset += MAX_SESSION_FILES) {
+		const batch = candidates.slice(offset, offset + MAX_SESSION_FILES);
+		const entries = await Promise.all(batch.map((name) => describeSession(directory, name)));
+		for (const entry of entries) if (entry) files.push(entry);
+	}
+	files.sort((left, right) =>
+		Number(right.filePath === activePath) - Number(left.filePath === activePath) ||
+		right.mtimeMs - left.mtimeMs || right.filePath.localeCompare(left.filePath),
 	);
-
+	const selected = files.slice(0, MAX_SESSION_FILES);
+	if (cache) {
+		const paths = new Set(selected.map((file) => file.filePath));
+		for (const key of cache.keys()) if (!paths.has(key)) cache.delete(key);
+	}
+	const sessions = await Promise.all(selected.map((file) => cache
+		? displaySummary(file, cwd, activePath, cache)
+		: parseSessionSummary(file, cwd, activePath),
+	));
 	return sessions
 		.filter((session): session is SessionSummary => Boolean(session))
 		.sort((left, right) => {

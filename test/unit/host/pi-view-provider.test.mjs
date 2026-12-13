@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -87,6 +87,61 @@ async function setupRegeneration(t, { firstPrompt = false } = {}) {
 	return { provider, actions, prompts, replacements, promptOrdinal: firstPrompt ? 0 : 1 };
 }
 
+test("regeneration waits for the requested file even if another identity appears", async (t) => {
+	const { provider, prompts } = await setupRegeneration(t);
+	const request = provider.client.request;
+	let switched = false;
+	let polls = 0;
+	provider.client.request = async (command) => {
+		const result = await request(command);
+		if (command.type === "switch_session") switched = true;
+		if (switched && command.type === "get_state" && ++polls === 1)
+			return { ...result, sessionFile: "unrelated.jsonl", sessionId: "other" };
+		return result;
+	};
+	await provider.regeneratePrompt(1, "try again");
+	assert.equal(polls, 2);
+	assert.equal(prompts.length, 1);
+});
+
+for (const edit of [false, true]) {
+	test(`${edit ? "edit" : "regenerate"} replays the selected prompt's original images`, async (t) => {
+		const { provider, promptOrdinal } = await setupRegeneration(t, { firstPrompt: edit });
+		const request = provider.client.request;
+		const { sessionFile } = await request({ type: "get_state" });
+		const images = [
+			{ type: "image", data: "YQ==", mimeType: "image/png" },
+			{ type: "image", data: "Yg==", mimeType: "image/jpeg" },
+		];
+		const rows = (await readFile(sessionFile, "utf8")).trim().split("\n").map(JSON.parse);
+		rows.find((row) => row.id === "u2").message.content = [{ type: "text", text: "try again" }, ...images];
+		await writeFile(sessionFile, rows.map((row) => JSON.stringify(row)).join("\n"));
+		let replay;
+		provider.client.request = async (command) => {
+			if (command.type === "prompt") replay = command;
+			return request(command);
+		};
+		if (edit) await provider.editPrompt(promptOrdinal, "try again", "edited");
+		else await provider.regeneratePrompt(promptOrdinal, "try again");
+		assert.deepEqual(replay, { type: "prompt", message: edit ? "edited" : "try again", images });
+	});
+}
+
+test("cancelled rewrite stops before polling or sending", async (t) => {
+	const { provider, actions, prompts } = await setupRegeneration(t);
+	const request = provider.client.request;
+	let cancelled = false;
+	provider.client.request = async (command) => {
+		assert.equal(cancelled, false, `unexpected RPC after cancellation: ${command.type}`);
+		if (command.type !== "switch_session") return request(command);
+		cancelled = true;
+		return { cancelled: true };
+	};
+	await provider.webviewMessageRouter.dispatch({ type: "regeneratePrompt", actionId: "retry", promptOrdinal: 1, text: "try again" });
+	assert.deepEqual(actions, [{ type: "actionResult", actionId: "retry", ok: true, cancelled: true }]);
+	assert.deepEqual(prompts, []);
+});
+
 for (const firstPrompt of [false, true]) {
 	test(`regenerate uses the newly selected model ${firstPrompt ? "in a fresh session" : "after restoring previous turns"}`, async (t) => {
 		const { provider, actions, prompts, replacements, promptOrdinal } = await setupRegeneration(t, { firstPrompt });
@@ -123,3 +178,74 @@ for (const [scenario, firstPrompt, nextModel] of [
 		assert.deepEqual(prompts, [{ text: "try again", model: nextModel, thinkingLevel: "high" }]);
 	});
 }
+
+test("the history window retains an old active file and a recently updated old file", async (t) => {
+	const loaded = await loadBundledModule({ entry: "src/services/sessionStore.ts" });
+	t.after(loaded.dispose);
+	const cwd = loaded.temporaryDirectory;
+	const files = Array.from({ length: 42 }, (_, i) => path.join(cwd, `${100 + i}.jsonl`));
+	await Promise.all(files.map(async (file, index) => {
+		const stamp = new Date(Date.UTC(2026, 0, index === 1 ? 60 : index + 1));
+		await writeFile(file, JSON.stringify({ type: "session", cwd, timestamp: stamp.toISOString() }));
+		await utimes(file, stamp, stamp);
+	}));
+	const sessions = await loaded.module.listProjectSessions(cwd, files[0], cwd);
+	assert.equal(sessions.length, 40);
+	assert.equal(sessions[0].path, files[1]);
+	assert.deepEqual(sessions.filter((item) => item.active).map((item) => item.path), [files[0]]);
+});
+
+test("display cache follows file changes, workspace, deletion and current selection", async (t) => {
+	const loaded = await loadBundledModule({ entry: "src/services/sessionStore.ts" });
+	t.after(loaded.dispose);
+	const cwd = loaded.temporaryDirectory;
+	const file = path.join(cwd, "test.jsonl");
+	const cache = new Map();
+	const list = (active, workspace = cwd) => loaded.module.listProjectSessions(workspace, active, cwd, cache);
+	const write = (name) => writeFile(file, [JSON.stringify({ type: "session", cwd }), JSON.stringify({ type: "session_info", name })].join("\n"));
+	await write("first");
+	assert.equal((await list(file))[0].active, true);
+	const firstRead = cache.get(file).summary;
+	assert.equal((await list())[0].active, false);
+	assert.equal(cache.get(file).summary, firstRead);
+	await write("updated title");
+	assert.equal((await list())[0].title, "updated title");
+	assert.notEqual(cache.get(file).summary, firstRead);
+	assert.deepEqual(await list(undefined, "other"), []);
+	await list();
+	await rm(file);
+	assert.deepEqual(await list(), []);
+	assert.equal(cache.size, 0);
+});
+
+test("a pending history refresh does not delay replay", async (t) => {
+	const { provider, prompts } = await setupRegeneration(t);
+	let release;
+	const pending = new Promise((resolve) => { release = resolve; });
+	let started;
+	const refreshing = new Promise((resolve) => { started = resolve; });
+	provider.sendSessionList = () => { started(); return pending; };
+	const replay = provider.regeneratePrompt(1, "try again");
+	await Promise.race([refreshing, replay]);
+	const sent = prompts.length;
+	release();
+	await replay;
+	assert.equal(sent, 1);
+});
+
+test("an older history request cannot overwrite a newer list", async (t) => {
+	const { provider, actions } = await setupRegeneration(t);
+	delete provider.sendSessionList;
+	const { sessionFile } = await provider.client.request({ type: "get_state" });
+	const folder = { uri: { fsPath: path.dirname(sessionFile) } };
+	provider.configuredSessionDirectory = () => folder.uri.fsPath;
+	let release;
+	provider.workspaceResources.requireWorkspaceFolder = () => new Promise((resolve) => { release = resolve; });
+	const older = provider.sendSessionList();
+	provider.workspaceResources.requireWorkspaceFolder = async () => folder;
+	await provider.sendSessionList();
+	release(folder);
+	await older;
+	assert.deepEqual(actions.map((message) => message.type), ["sessionList"]);
+	assert.equal(actions[0].sessions.length, 1);
+});

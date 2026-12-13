@@ -133,7 +133,6 @@ export interface PiStats extends JsonRecord {
 	assistantMessages?: number;
 	toolResults?: number;
 	toolCalls?: number;
-	cost?: number;
 	contextUsage?: {
 		tokens?: number | null;
 		contextWindow?: number;

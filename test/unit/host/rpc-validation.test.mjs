@@ -292,6 +292,7 @@ test("state and stats reject nonsense counters but keep null context usage", asy
 			cost: 0.45,
 			contextUsage: { tokens: null, contextWindow: 200000, percent: null },
 		});
+		assert.equal("cost" in stats, false);
 		assert.equal(stats.contextUsage.tokens, null);
 		assert.equal(stats.contextUsage.percent, null);
 		assert.equal(stats.userMessages, 5);

@@ -207,8 +207,7 @@ export function parseCommandsResponse(value: unknown): PiCommand[] {
 }
 
 export function parsePiStats(value: unknown): PiStats {
-	const stats = record(value, "session stats");
-	optionalNumber(stats.cost, "stats.cost");
+	const { cost: _ignoredCost, ...stats } = record(value, "session stats");
 	optionalNonNegativeInteger(stats.totalMessages, "stats.totalMessages");
 	optionalNonNegativeInteger(stats.userMessages, "stats.userMessages");
 	optionalNonNegativeInteger(stats.assistantMessages, "stats.assistantMessages");

@@ -36,12 +36,10 @@ function sessionStats({
 	contextWindow = 1000,
 	contextTokens = 500,
 	tokens = { input: 1000, output: 500, cacheRead: 100, cacheWrite: 50 },
-	cost = 1.5,
 } = {}) {
 	return {
 		totalMessages: 8,
 		toolCalls: 3,
-		cost,
 		tokens: {
 			...tokens,
 			total: tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite,
@@ -57,7 +55,7 @@ function sessionStats({
 
 const BASE_TOKEN_TOTAL = 1650;
 
-test("parses a pi usage payload into tokens and cost", async () => {
+test("parses only tokens even when pi reports a cost", async () => {
 	const loaded = await loadStreamUsage();
 	try {
 		const parsed = loaded.module.parseUsageParts(
@@ -65,14 +63,13 @@ test("parses a pi usage payload into tokens and cost", async () => {
 		);
 		assert.deepEqual(parsed, {
 			tokens: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
-			cost: 5,
 		});
 	} finally {
 		await loaded.dispose();
 	}
 });
 
-test("treats a missing cost breakdown as zero cost", async () => {
+test("token totals do not depend on a cost breakdown", async () => {
 	const loaded = await loadStreamUsage();
 	try {
 		const parsed = loaded.module.parseUsageParts({
@@ -82,7 +79,7 @@ test("treats a missing cost breakdown as zero cost", async () => {
 			cacheWrite: 4,
 			totalTokens: 10,
 		});
-		assert.equal(parsed.cost, 0);
+		assert.equal("cost" in parsed, false);
 		assert.equal(loaded.module.usagePartsTotal(parsed), 10);
 	} finally {
 		await loaded.dispose();
@@ -130,16 +127,13 @@ test("adds and inspects usage parts without mutating inputs", async () => {
 			loaded.module;
 		const base = {
 			tokens: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
-			cost: 0.5,
 		};
 		const extra = {
 			tokens: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40 },
-			cost: 1.5,
 		};
 		const sum = addUsageParts(base, extra);
 		assert.deepEqual(sum, {
 			tokens: { input: 11, output: 22, cacheRead: 33, cacheWrite: 44 },
-			cost: 2,
 		});
 		assert.equal(usagePartsTotal(sum), 110);
 		assert.deepEqual(base.tokens, {
@@ -155,11 +149,10 @@ test("adds and inspects usage parts without mutating inputs", async () => {
 			cacheWrite: 40,
 		});
 		assert.equal(isEmptyUsageParts(zeroUsageParts()), true);
-		assert.equal(isEmptyUsageParts({ ...zeroUsageParts(), cost: 0.01 }), false);
+		assert.equal(isEmptyUsageParts({ ...zeroUsageParts(), cost: 0.01 }), true);
 		assert.equal(
 			isEmptyUsageParts({
 				tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 1 },
-				cost: 0,
 			}),
 			false,
 		);
@@ -197,7 +190,7 @@ test("accumulates every finished round instead of replacing the previous one", a
 		assert.equal(displayed.tokens.cacheRead, 100);
 		assert.equal(displayed.tokens.cacheWrite, 50);
 		assert.equal(displayed.tokens.total, BASE_TOKEN_TOTAL + 250 + 500);
-		assert.equal(displayed.cost, 1.5 + 0.02 + 0.03);
+		assert.equal("cost" in displayed, false);
 	} finally {
 		await loaded.dispose();
 	}
@@ -218,7 +211,6 @@ test("counts an in-flight call once, not twice, across its commit", async () => 
 			tracker.displayStats(sessionStats()).tokens.total,
 			BASE_TOKEN_TOTAL + 250,
 		);
-		assert.equal(tracker.displayStats(sessionStats()).cost, 1.51);
 	} finally {
 		await loaded.dispose();
 	}
@@ -316,7 +308,6 @@ test("counts tool usage in session totals without moving context", async () => {
 		const displayed = tracker.displayStats(sessionStats());
 		assert.equal(displayed.contextUsage.percent, 25);
 		assert.equal(displayed.tokens.total, BASE_TOKEN_TOTAL + 250 + 1000);
-		assert.equal(displayed.cost, 2);
 	} finally {
 		await loaded.dispose();
 	}
@@ -406,7 +397,7 @@ test("each agent run starts over from the snapshot it was given", async () => {
 	}
 });
 
-test("treats a snapshot without token or cost fields as zero base", async () => {
+test("treats a snapshot without token fields as zero base", async () => {
 	const loaded = await loadStreamUsage();
 	try {
 		const tracker = new loaded.module.StreamingUsageTracker();
@@ -422,7 +413,6 @@ test("treats a snapshot without token or cost fields as zero base", async () => 
 			cacheWrite: 0,
 			total: 250,
 		});
-		assert.equal(displayed.cost, 0.02);
 	} finally {
 		await loaded.dispose();
 	}

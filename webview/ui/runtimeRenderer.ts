@@ -1,6 +1,6 @@
 import type { UiState } from "../app/state.js";
-import type { StreamingUsageTracker } from "../streamUsage.js";
-import { formatCost, formatTokenCount } from "../transcript/messageTime.js";
+import { cacheHitRate, type StreamingUsageTracker } from "../streamUsage.js";
+import { formatTokenCount } from "../transcript/messageTime.js";
 import { positionPopupAbove } from "./popupPosition.js";
 
 interface RuntimeElements {
@@ -37,14 +37,10 @@ export function createRuntimeRenderer(options: RuntimeRendererOptions) {
   elements.widgetArea.textContent = lines.join("\n");
  }
  function renderRuntimeMeta(): void {
-  const locale = ui.timeContext.locale || undefined;
-  const parts: string[] = [];
   const stats = usage.displayStats(ui.stats);
   const context = stats?.contextUsage?.percent;
-  if (typeof context === "number") parts.push(`上下文 ${Math.round(context)}%`);
-  if (typeof stats?.cost === "number" && stats.cost > 0) parts.push(formatCost(stats.cost, locale));
   elements.runtimeMeta.hidden = !stats;
-  elements.runtimeMeta.textContent = parts.join(" \u00b7 ") || "用量";
+  elements.runtimeMeta.textContent = typeof context === "number" ? `上下文 ${Math.round(context)}%` : "上下文";
   elements.runtimeMeta.title = "会话用量详情";
   if (elements.runtimeMeta.hidden) dismissUsagePanel();
   else if (!elements.usagePanel.hidden) renderUsagePanel();
@@ -77,6 +73,10 @@ export function createRuntimeRenderer(options: RuntimeRendererOptions) {
  return { renderQueue, renderWidgets, renderRuntimeMeta, toggleUsagePanel, dismissUsagePanel };
 }
 
+function formatCacheHitRate(stats: UiState["stats"]): string | undefined {
+ const rate = cacheHitRate(stats?.tokens);
+ return rate === undefined ? undefined : `${Math.round(rate * 1000) / 10}%`;
+}
 export function usageRows(stats: UiState["stats"], locale?: string): Array<[string, string]> {
  if (!stats) return [["用量", "pi 暂未上报"]];
  const rows: Array<[string, string]> = [];
@@ -87,7 +87,7 @@ export function usageRows(stats: UiState["stats"], locale?: string): Array<[stri
   ["输入", formatTokenCount(tokens.input, locale)], ["输出", formatTokenCount(tokens.output, locale)],
   ["缓存读取", formatTokenCount(tokens.cacheRead, locale)], ["缓存写入", formatTokenCount(tokens.cacheWrite, locale)], ["总 token", formatTokenCount(tokens.total, locale)],
  );
- if (typeof stats.cost === "number") rows.push(["费用", formatCost(stats.cost, locale)]);
+ if (tokens) rows.push(["缓存命中率", formatCacheHitRate(stats) ?? "—"]);
  if (typeof stats.totalMessages === "number") rows.push(["消息", formatTokenCount(stats.totalMessages, locale)]);
  if (typeof stats.toolCalls === "number") rows.push(["工具调用", formatTokenCount(stats.toolCalls, locale)]);
  return rows;

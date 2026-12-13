@@ -134,7 +134,7 @@ test("date separators break on the local calendar day", async () => {
 test("usage formatting keeps null distinguishable from zero", async () => {
 	const loaded = await loadMessageTime();
 	try {
-		const { formatTokenCount, formatCost } = loaded.module;
+		const { formatTokenCount } = loaded.module;
 		assert.equal(formatTokenCount(105000, "en-US"), "105,000");
 		assert.equal(formatTokenCount(0, "en-US"), "0");
 		// pi reports null context usage right after compaction. It must not render
@@ -142,13 +142,6 @@ test("usage formatting keeps null distinguishable from zero", async () => {
 		assert.equal(formatTokenCount(null, "en-US"), "—");
 		assert.equal(formatTokenCount(undefined, "en-US"), "—");
 
-		assert.equal(formatCost(0.45, "en-US"), "$0.45");
-		// An ordinary total is pinned at two decimals rather than trailing the four
-		// digits the formatter used to allow.
-		assert.equal(formatCost(4.5479, "en-US"), "$4.55");
-		// A sub-cent cost keeps enough precision to not read as free.
-		assert.equal(formatCost(0.0002, "en-US"), "$0.0002");
-		assert.equal(formatCost(null, "en-US"), "—");
 	} finally {
 		await loaded.dispose();
 	}
@@ -186,7 +179,6 @@ test("formatters are built once per locale rather than per call", async () => {
 	try {
 		const {
 			formatAbsoluteTime,
-			formatCost,
 			formatDaySeparator,
 			formatRelativeTime,
 			formatTokenCount,
@@ -198,12 +190,10 @@ test("formatters are built once per locale rather than per call", async () => {
 			formatAbsoluteTime(now, "en");
 			formatDaySeparator(threeDaysAgo, now, "en");
 			formatTokenCount(12_345, "en");
-			formatCost(0.0042, "en");
-			formatCost(1.23, "en");
 		}
-		// Three date call sites, three number variants. Not 300.
+		// Three date formatters and one token formatter per locale.
 		assert.equal(dateConstructions, 3);
-		assert.equal(numberConstructions, 3);
+		assert.equal(numberConstructions, 1);
 
 		formatAbsoluteTime(now, "de");
 		assert.equal(dateConstructions, 4, "a new locale needs its own formatter");

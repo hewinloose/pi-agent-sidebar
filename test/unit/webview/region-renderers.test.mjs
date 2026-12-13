@@ -24,7 +24,7 @@ test("header title preserves trimming, context stripping, title seed and truncat
  assert.equal(connectionLabel({ connection: "disconnected", connectionDetail: "进程已退出" }), "进程已退出");
 });
 
-test("runtime rows report Chinese labels while preserving unknown context, zero cost and token counts", async (t) => {
+test("runtime rows show cache hit rate instead of cost and preserve unknown context", async (t) => {
  const loaded = await loadBundledModule({ entry: "webview/ui/runtimeRenderer.ts" });
  t.after(loaded.dispose);
  const { usageRows } = loaded.module;
@@ -37,10 +37,29 @@ test("runtime rows report Chinese labels while preserving unknown context, zero 
   ["缓存读取", "3"],
   ["缓存写入", "4"],
   ["总 token", "19"],
-  ["费用", "$0.00"],
+  ["缓存命中率", "17.6%"],
   ["消息", "0"],
   ["工具调用", "0"],
  ]);
+ const runtimeMeta = {};
+ const state = { stats: { cost: 4, contextUsage: { percent: 32 } }, timeContext: { locale: "en" } };
+ const renderer = loaded.module.createRuntimeRenderer({
+  elements: { runtimeMeta, usagePanel: { hidden: true } }, state, usage: { displayStats: (stats) => stats },
+ });
+ for (const [tokens, expected] of [
+  [{ input: 0, cacheRead: 0, cacheWrite: 0 }, undefined],
+  [{ input: 10 }, undefined],
+  [{ input: 10, cacheRead: 0 }, "0%"],
+  [{ input: 0, cacheRead: 10 }, "100%"],
+  [{ input: 2, cacheRead: 9, cacheWrite: 1, output: 300 }, "75%"],
+ ]) {
+  state.stats.tokens = tokens;
+  renderer.renderRuntimeMeta();
+  assert.equal(runtimeMeta.textContent, "上下文 32%");
+  const details = Object.fromEntries(usageRows(state.stats));
+  assert.equal(details["缓存命中率"], expected ?? "—");
+  assert.equal("费用" in details, false);
+ }
 });
 
 test("composer renderer preserves input caching, pending-submit and busy button behavior", async (t) => {

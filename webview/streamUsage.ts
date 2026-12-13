@@ -1,14 +1,7 @@
 import { objectValue } from "../shared/jsonValues.js";
 import type { PiStats } from "../shared/protocol.js";
 
-/**
- * 流式期间的实时 token 用量。
- *
- * pi 的 `message_update` 事件携带当次 LLM 调用（一条 assistant 回复）的实时累计
- * usage，而 `get_session_stats` 的 snapshot 只在回复结束后刷新。把「已结束调用」
- * 与「在飞调用」的用量叠加在最近一次 snapshot 之上，footer 就能在流式中实时跳动；
- * snapshot 一到即为权威值，这些状态随之归零。
- */
+/** 流式期间只跟踪 token；收到新的会话快照后清零。 */
 export interface UsageParts {
 	tokens: {
 		input: number;
@@ -16,34 +9,24 @@ export interface UsageParts {
 		cacheRead: number;
 		cacheWrite: number;
 	};
-	cost: number;
 }
 
 export function zeroUsageParts(): UsageParts {
-	return {
-		tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		cost: 0,
-	};
+	return { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
 
-export function isEmptyUsageParts(usage: UsageParts): boolean {
+export function isEmptyUsageParts({ tokens }: UsageParts): boolean {
 	return (
-		usage.cost === 0 &&
-		usage.tokens.input === 0 &&
-		usage.tokens.output === 0 &&
-		usage.tokens.cacheRead === 0 &&
-		usage.tokens.cacheWrite === 0
+		tokens.input === 0 &&
+		tokens.output === 0 &&
+		tokens.cacheRead === 0 &&
+		tokens.cacheWrite === 0
 	);
 }
 
 /** 与 pi 的 `calculateContextTokens` 同口径：一次调用的全部 token。 */
-export function usagePartsTotal(usage: UsageParts): number {
-	return (
-		usage.tokens.input +
-		usage.tokens.output +
-		usage.tokens.cacheRead +
-		usage.tokens.cacheWrite
-	);
+export function usagePartsTotal({ tokens }: UsageParts): number {
+	return tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
 }
 
 export function addUsageParts(base: UsageParts, extra: UsageParts): UsageParts {
@@ -54,58 +37,40 @@ export function addUsageParts(base: UsageParts, extra: UsageParts): UsageParts {
 			cacheRead: base.tokens.cacheRead + extra.tokens.cacheRead,
 			cacheWrite: base.tokens.cacheWrite + extra.tokens.cacheWrite,
 		},
-		cost: base.cost + extra.cost,
 	};
 }
 
-/**
- * 解析 RPC 事件里的 pi `Usage` 对象（message_update.usage / message.usage）。
- * 结构不符时返回 undefined，调用方沿用已有值，而不是把 footer 打回零。
- */
+/** pi 将普通输入、缓存读取和写入分开上报。按会话输入量加权，不计输出。 */
+export function cacheHitRate(tokens: PiStats["tokens"]): number | undefined {
+	if (!tokens) return undefined;
+	const { input, cacheRead, cacheWrite = 0 } = tokens;
+	if (input === undefined || cacheRead === undefined || input < 0 || cacheRead < 0 || cacheWrite < 0)
+		return undefined;
+	const totalInput = input + cacheRead + cacheWrite;
+	return Number.isFinite(totalInput) && totalInput > 0 ? cacheRead / totalInput : undefined;
+}
+
+/** 结构不符时沿用已有值，而不是把 footer 打回零。 */
 export function parseUsageParts(value: unknown): UsageParts | undefined {
-	const usage = objectValue(value);
-	const readPart = (
-		key: "input" | "output" | "cacheRead" | "cacheWrite",
-	): number => {
-		const part = usage[key];
-		return typeof part === "number" && Number.isFinite(part) ? part : NaN;
-	};
-	const input = readPart("input");
-	const output = readPart("output");
-	const cacheRead = readPart("cacheRead");
-	const cacheWrite = readPart("cacheWrite");
+	const { input, output, cacheRead, cacheWrite } = objectValue(value);
 	if (
-		!Number.isFinite(input) ||
-		!Number.isFinite(output) ||
-		!Number.isFinite(cacheRead) ||
-		!Number.isFinite(cacheWrite)
+		typeof input !== "number" || !Number.isFinite(input) ||
+		typeof output !== "number" || !Number.isFinite(output) ||
+		typeof cacheRead !== "number" || !Number.isFinite(cacheRead) ||
+		typeof cacheWrite !== "number" || !Number.isFinite(cacheWrite)
 	)
 		return undefined;
-	const costRecord = objectValue(usage.cost);
-	const cost =
-		typeof costRecord.total === "number" && Number.isFinite(costRecord.total)
-			? costRecord.total
-			: 0;
-	return { tokens: { input, output, cacheRead, cacheWrite }, cost };
+	return { tokens: { input, output, cacheRead, cacheWrite } };
 }
 
 /**
  * 流式用量状态机：跟随 pi 的事件流累积，并在 snapshot 之上合成展示值。
- *
  * 每个方法对应一个事件，返回是否有变化（调用方据此决定是否重绘 footer）。
  */
 export class StreamingUsageTracker {
-	/** 已结束调用的累计用量，叠加在 snapshot 之上。 */
 	private finished = zeroUsageParts();
-	/** 在飞调用的实时用量。 */
 	private active: UsageParts | undefined;
-	/**
-	 * 最近一次被采信的调用用量，用于 context。
-	 *
-	 * context 口径是「最新一次调用」而非累计：pi 取最近一条有效 assistant usage
-	 * （跳过 aborted/error 与全零）。工具执行期间没有新的 usage，此时沿用上一次
-	 * 调用的值，与 pi 的 snapshot 口径一致。
-	 */
+	/** context 只取最近一次有效调用，工具执行期间沿用上一次的值。 */
 	private latestAccepted: UsageParts | undefined;
 
 	public reset(): void {
@@ -114,17 +79,15 @@ export class StreamingUsageTracker {
 		this.latestAccepted = undefined;
 	}
 
-	/** 新一轮 agent 运行开始：从最近一次 snapshot 之上重新累计。 */
 	public startAgentRun(): void {
 		this.reset();
 	}
 
-	/** 新一轮 LLM 调用开始：在飞用量从零累计，上一轮已在 commitCall 提交。 */
 	public beginCall(): void {
 		this.active = undefined;
 	}
 
-	/** message_update：覆盖式写入在飞用量（provider 报的是累计值，不是增量）。 */
+	/** message_update 上报的是当次调用的累计值，不是增量。 */
 	public applyUpdate(value: unknown): boolean {
 		const usage = parseUsageParts(value);
 		if (!usage) return false;
@@ -132,7 +95,6 @@ export class StreamingUsageTracker {
 		return true;
 	}
 
-	/** assistant 的 message_end：最终用量并入累计，有效时更新 context 基准。 */
 	public commitCall(value: unknown, stopReason: string): boolean {
 		const usage = parseUsageParts(value);
 		if (!usage) return false;
@@ -149,7 +111,7 @@ export class StreamingUsageTracker {
 		return true;
 	}
 
-	/** toolResult 的 message_end：工具用量只进 session 累计，不做 context 基准。 */
+	/** 工具用量只进 session 累计，不做 context 基准。 */
 	public addToolUsage(value: unknown): boolean {
 		const usage = parseUsageParts(value);
 		if (!usage) return false;
@@ -161,13 +123,9 @@ export class StreamingUsageTracker {
 		return this.active !== undefined || !isEmptyUsageParts(this.finished);
 	}
 
-	/** snapshot 统计 + 流式实时增量，用于 footer 实时显示。 */
 	public displayStats(stats: PiStats | undefined): PiStats | undefined {
 		if (!stats || !this.hasLiveUsage()) return stats;
-		const combined = addUsageParts(
-			addUsageParts(zeroUsageParts(), this.finished),
-			this.active ?? zeroUsageParts(),
-		);
+		const combined = this.active ? addUsageParts(this.finished, this.active) : this.finished;
 		const baseTokens = stats.tokens;
 		const input = (baseTokens?.input ?? 0) + combined.tokens.input;
 		const output = (baseTokens?.output ?? 0) + combined.tokens.output;
@@ -183,18 +141,10 @@ export class StreamingUsageTracker {
 				cacheWrite,
 				total: input + output + cacheRead + cacheWrite,
 			},
-			cost: (typeof stats.cost === "number" ? stats.cost : 0) + combined.cost,
 		};
 	}
 
-	/**
-	 * 流式期间的 context 占用：取最近一次被采信的调用总 token，窗口沿用 snapshot。
-	 * 全零 usage 不采信，避免 provider 未报数时把 context 显示成 0%。
-	 *
-	 * pi 自己会在最后一次 usage 之上叠加其后消息的估算值（如尚未送出的工具结果），
-	 * 这里不复制那套估算：在飞调用的 usage 已包含完整 prompt，数值是精确的；
-	 * 仅在两轮调用之间会略低于 pi 的估算值，下一轮 usage 到达即对齐。
-	 */
+	/** 全零 usage 不采信，避免 provider 未报数时把 context 显示成 0%。 */
 	private liveContextUsage(stats: PiStats): PiStats["contextUsage"] {
 		const contextWindow = stats.contextUsage?.contextWindow;
 		if (typeof contextWindow !== "number" || contextWindow <= 0) return undefined;

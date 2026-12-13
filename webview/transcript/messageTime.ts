@@ -193,7 +193,7 @@ export function formatDaySeparator(
 }
 
 /**
- * Formats token and cost details for the usage panel.
+ * Formats token counts for the usage panel.
  *
  * `null` is preserved as "unavailable": pi reports null context usage right
  * after compaction, and showing 0% there would be a lie.
@@ -208,34 +208,5 @@ export function formatTokenCount(value: unknown, locale?: string): string {
 		).format(Math.round(value));
 	} catch {
 		return String(Math.round(value));
-	}
-}
-
-export function formatCost(value: unknown, locale?: string): string {
-	if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-	// Two option sets, not one: a sub-cent cost needs four decimals to stay
-	// visible at all, while an ordinary total reads best pinned at exactly two —
-	// minimum and maximum move together, so `$4.5479` rounds to `$4.55` instead
-	// of trailing four digits. Keyed apart so each is built once.
-	const subcent = value > 0 && value < 0.01;
-	const digits = subcent ? 4 : 2;
-	const variant = subcent ? "cost-subcent" : "cost";
-	try {
-		return memoized(
-			numberFormatters,
-			`${locale || ""}:${variant}`,
-			() =>
-				new Intl.NumberFormat(locale || undefined, {
-					style: "currency",
-					currency: "USD",
-					// Chromium's ICU renders plain USD as "US$" in en locales; the narrow
-					// symbol pins it to "$" across runtimes (Node already formats "$").
-					currencyDisplay: "narrowSymbol",
-					minimumFractionDigits: digits,
-					maximumFractionDigits: digits,
-				}),
-		).format(value);
-	} catch {
-		return `$${value.toFixed(digits)}`;
 	}
 }

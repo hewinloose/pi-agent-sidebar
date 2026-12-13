@@ -1,5 +1,14 @@
 ﻿# Changelog
 
+## 1.1.2
+
+- Keep original images when editing or regenerating a prompt. Wait for the
+  requested session before replaying, and stop immediately if the switch is cancelled.
+- Keep active and recently updated sessions in history, reuse unchanged summaries,
+  and refresh the list without delaying prompt replay.
+- Show cache hit rate in the context details popup only. Remove cost tracking
+  and currency display from the sidebar.
+
 ## 1.1.1
 
 - Preserve the selected thinking level when regenerating a response after a pause.

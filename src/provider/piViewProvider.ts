@@ -36,6 +36,7 @@ import {
 import {
 	deleteProjectSession,
 	listProjectSessions,
+	type SessionSummaryCache,
 	resolveSessionDirectory,
 } from "../services/sessionStore.js";
 import { streamingBehaviorFor } from "./deliveryPolicy.js";
@@ -63,6 +64,7 @@ import {
 	planDeletePrompt,
 	planHoldsUserTurn,
 	planTruncateFromPrompt,
+	promptImages,
 	rewrittenSessionPath,
 	withNewIdentity,
 	writeSessionDocument,
@@ -135,6 +137,8 @@ export class PiViewProvider
 	private composerFocusRequestSequence = Date.now();
 	private pendingComposerFocusRequestId: number | undefined;
 	private workspaceGeneration = 0;
+	private readonly sessionSummaryCache: SessionSummaryCache = new Map();
+	private sessionListRevision = 0;
 	private snapshotSequence = 0;
 	/**
 	 * Set when a post is refused because the view is hidden.
@@ -701,25 +705,7 @@ export class PiViewProvider
 				await this.sendSessionList();
 				return;
 			}
-			const previous = this.sessionIdentity(previousState);
-			const result = parseSessionChangeResult(
-				await client.request({
-					type: "switch_session",
-					sessionPath: target.path,
-				}),
-			);
-			this.assertSessionMutationContext(client, generation);
-			if (result.cancelled) {
-				throw new SessionMutationCancelledError(
-					"Session switch was cancelled by a pi extension.",
-				);
-			}
-			await this.waitForSessionReplacement(
-				client,
-				generation,
-				previous,
-				target.path,
-			);
+			await this.activateSessionFile(client, generation, target.path, this.sessionIdentity(previousState));
 			await this.refreshSnapshot();
 			await this.sendSessionList();
 		});
@@ -941,6 +927,7 @@ export class PiViewProvider
 				kind === "delete"
 					? planDeletePrompt(document, entryId)
 					: planTruncateFromPrompt(document, entryId);
+			const images = kind === "delete" ? [] : promptImages(document, entryId);
 			const keepsHistory = planHoldsUserTurn(plan);
 			if (!keepsHistory) {
 				// pi cannot open a session that holds no user turn, so a rewrite that
@@ -976,13 +963,17 @@ export class PiViewProvider
 			} finally {
 				this.assertSessionMutationContext(client, generation);
 				await this.refreshSnapshot({ historyRewritten: keepsHistory });
-				await this.sendSessionList();
+				if (kind === "delete") await this.sendSessionList();
+				else void this.sendSessionList().catch((error: unknown) => {
+					this.output.appendLine(`[session] ${toErrorMessage(error)}`);
+				});
 			}
 			if (kind === "delete") return;
 			this.assertSessionMutationContext(client, generation);
 			await client.request({
 				type: "prompt",
 				message: kind === "edit" ? (newText ?? text) : text,
+				images: images.length > 0 ? images : undefined,
 			});
 		});
 	}
@@ -1037,23 +1028,23 @@ export class PiViewProvider
 	}
 
 	/**
-	 * Switches pi onto a session file this extension just wrote.
-	 *
-	 * Deliberately not `switchSession()`: that one validates the path against a
-	 * freshly listed set and takes the mutation queue itself, which would deadlock
-	 * inside the caller that already holds it. The file here is a sibling of the
-	 * one pi is holding, so it is already inside the workspace's session store.
+	 * Switches to a validated history entry or a newly written sibling file.
+	 * Both callers already hold the mutation queue.
 	 */
 	private async activateSessionFile(
 		client: PiRpcClient,
 		generation: number,
 		sessionFile: string,
+		previousIdentity?: SessionIdentity,
 	): Promise<void> {
-		const previous = this.sessionIdentity(parsePiState(await client.request({ type: "get_state" })));
+		const previous = previousIdentity ?? this.sessionIdentity(parsePiState(await client.request({ type: "get_state" })));
 		this.assertSessionMutationContext(client, generation);
 		// `sessionPath`, not `path`: pi reads the field by that name, and anything
 		// else reaches it as `undefined` and dies inside its own path handling.
-		await client.request({ type: "switch_session", sessionPath: sessionFile });
+		const result = parseSessionChangeResult(await client.request({ type: "switch_session", sessionPath: sessionFile }));
+		this.assertSessionMutationContext(client, generation);
+		if (result.cancelled)
+			throw new SessionMutationCancelledError("Session switch was cancelled by a pi extension.");
 		await this.waitForSessionReplacement(client, generation, previous, sessionFile);
 	}
 
@@ -1181,15 +1172,8 @@ export class PiViewProvider
 				(previous.sessionFile !== undefined &&
 					next.sessionFile !== undefined &&
 					path.resolve(previous.sessionFile) !== path.resolve(next.sessionFile));
-			// With no previous identity there is no baseline to compare against.
-			// Without an expected file (new/clone/fork) any post-command state is
-			// already terminal — including identity appearing from nothing, which is
-			// exactly a fresh pi's first new session — so waiting could only end in a
-			// false timeout. With one (switch), expectedPathMatches does the
-			// verifying and must not be bypassed.
-			const noIdentityToCompare =
-				!hadIdentity && expectedSessionFile === undefined;
-			if (expectedPathMatches || identityChanged || noIdentityToCompare) {
+			// A different session is not necessarily the requested one.
+			if (expectedSessionFile !== undefined ? expectedPathMatches : identityChanged || !hadIdentity) {
 				this.state = next;
 				return;
 			}
@@ -1549,12 +1533,20 @@ export class PiViewProvider
 	}
 
 	private async sendSessionList(): Promise<void> {
+		const revision = ++this.sessionListRevision;
+		const generation = this.workspaceGeneration;
+		const activePath = this.state.sessionFile;
+		const isCurrent = () => !this.disposed && revision === this.sessionListRevision &&
+			generation === this.workspaceGeneration && activePath === this.state.sessionFile;
 		const folder = await this.workspaceResources.requireWorkspaceFolder();
+		if (!isCurrent()) return;
 		const sessions = await listProjectSessions(
 			folder.uri.fsPath,
-			this.state.sessionFile,
+			activePath,
 			this.configuredSessionDirectory(folder),
+			this.sessionSummaryCache,
 		);
+		if (!isCurrent()) return;
 		await this.post({ type: "sessionList", sessions });
 	}
 

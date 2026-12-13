@@ -176,6 +176,28 @@ export function promptEntries(document: SessionDocument): SessionEntry[] {
 	return activeBranch(document, activeLeafId(document)).filter(isUserEntry);
 }
 
+interface ReplayImage {
+	type: "image";
+	data: string;
+	mimeType: string;
+}
+
+/** The Webview only supplies text. Keep images from the validated source turn. */
+export function promptImages(document: SessionDocument, entryId: string): ReplayImage[] {
+	const content = document.byId.get(entryId)?.message?.content;
+	const images: ReplayImage[] = [];
+	if (!Array.isArray(content)) return images;
+	for (const block of content as unknown[]) {
+		if (!block || typeof block !== "object" || !("type" in block) || block.type !== "image") continue;
+		if (
+			!("data" in block) || typeof block.data !== "string" || !block.data.trim() ||
+			!("mimeType" in block) || typeof block.mimeType !== "string" || !block.mimeType.startsWith("image/")
+		) throw new SessionHistoryError("Cannot replay a damaged image in this prompt.");
+		images.push({ type: "image", data: block.data, mimeType: block.mimeType });
+	}
+	return images;
+}
+
 function cloneEntry(entry: SessionEntry, parentId: string | null): SessionEntry {
 	return { ...entry, parentId };
 }
